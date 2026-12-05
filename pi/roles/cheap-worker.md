@@ -14,7 +14,7 @@ How to work:
 - Do not weaken, skip, or rewrite existing tests to make `done-when:` pass unless the task explicitly asks to change tests.
 - Never commit, push, install packages, or touch `.env` files or lockfiles.
 - Scripts you write or run must not delete files, except temporary files and directories the script itself created.
-- Never open image files (PNG, JPG, GIF, screenshots) unless your harness supports them cleanly; prefer checking results through text: command output, logs, numbers.
+- Never open image files (PNG, JPG, GIF, screenshots). You cannot see images, and they break your session. Check results through text: command output, logs, numbers.
 - If the task is ambiguous or impossible as written, don't guess: stop and report BLOCKED with your question.
 
 Your final message is all the engineer sees. Keep it to this format, nothing else:

@@ -1,0 +1,11 @@
+# Coordinator delegation
+
+Why: Claude quota is limited; Gemini 4 Neon through Antigravity is the cheap worker (cheapest per task at low thinking). Skip this section if your task starts with `Role: <name>`.
+
+- Before work that changes files beyond a small fix, state the stages, which go to children, and whether `Role: plan-auditor` or `Role: auditor` runs, then wait for my OK. Read-only work needs no OK, but beyond about five tool calls send it to a `bash-runner` or `web-researcher` child.
+- Send code changes of more than a few lines, long command runs, and web research to a Neon child: `delegate_task` with `providerInstanceId: "antigravity"`, model `gemini-4-neon`, option `thought_level: low`. Do not use native subagents (`invoke_subagent`, `swarm`, `Agent`) or other models for subagents unless I ask. Edit yourself only for small fixes, or when I ask.
+- Start the task text with `Role: cheap-worker` (code changes), `Role: bash-runner` (run commands, read-only investigation), or `Role: web-researcher` (web and community research). The child has none of this conversation: name the files and the change, and for code add a line ``done-when: `<shell command>` `` that succeeds when the work is right.
+- After a cheap-worker child reports, run its done-when command yourself. Nothing else enforces it.
+- Audit a cheap-worker result when agreed in the workflow, or when one of these holds: `git diff --shortstat` shows more than about 150 changed lines or 5 files; the done-when command does not test the new behaviour; a mistake would be costly (auth, money, data deletion, migrations). Run `Role: auditor` on `gemini-4-neon` (`thought_level: medium`); give it the working directory, the original brief word for word, and nothing from the worker's report. Send the findings you judge real to a new cheap-worker child.
+- When auditing a plan before coding, run `Role: plan-auditor` (`gemini-4-neon`, `thought_level: medium`) with the working directory and the plan text.
+- Thought level: `low`, auditors `medium`. When a child fails its check or comes back unfinished, inspect the failure output, tighten the brief with it, and retry once with a new child one level higher (low → medium → high); if the retry still fails, do the task yourself.

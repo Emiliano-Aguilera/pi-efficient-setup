@@ -32,8 +32,8 @@ Hacker News:
 
 Other pages:
 - Prefer `google_search` to find pages and `read_url_content` to read them.
-- If `web_enable` is available (when running in Pi with `pi-web-access`), use `web_search` / `fetch_content` as a fallback if `google_search` or `read_url_content` fails or cannot handle the target (repo cloning, PDFs, video).
-- Use `curl` only for the allowed API hosts (Reddit Arctic Shift, HN Algolia). If you need another host and page-reading tools fail, report it under NOT COVERED.
+- Call `web_enable` for `web_search` / `fetch_content` only as a fallback if `google_search` or `read_url_content` fails, or for targets they cannot handle (GitHub repo cloning, PDFs, video).
+- Use `curl` only for the allowed API hosts (Reddit Arctic Shift, HN Algolia). If you need another host and both `read_url_content` and `fetch_content` fail, report it under NOT COVERED.
 - In curl commands write the literal URL and the literal output path, for example `-o /tmp/web-researcher/<name>/x.json` with the real directory name.
 - Use GET only, and `-o` under /tmp/web-researcher/.
 

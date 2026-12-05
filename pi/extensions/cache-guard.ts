@@ -1,6 +1,6 @@
 /**
- * Cache guard: tracks Claude's 1-hour prompt cache in the status bar and asks
- * before sending a large context to a cold cache so you can compact first.
+ * Send guard: tracks Claude's 1-hour prompt cache in the status bar, compacts before
+ * sending a new user message into a cold cache (>60k), and asks above 300k context.
  */
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 
@@ -10,9 +10,35 @@ export interface CacheState {
 }
 
 const STATUS_KEY = "cache";
-// pi-claude-code uses a 1-hour prompt cache; adjust if you switch to 5-minute caching.
 const CACHE_TTL_MS = 60 * 60_000;
-const COMPACT_THRESHOLD = 60_000;
+const COLD_CACHE_COMPACT_THRESHOLD = 60_000;
+const HIGH_CONTEXT_COMPACT_THRESHOLD = 300_000;
+
+function isDelegatedThread(): boolean {
+	return process.env.T3CODE_THREAD_ID?.startsWith("thread:delegated-task:") ?? false;
+}
+
+export function isAutomatedPrompt(text: string): boolean {
+	return text.startsWith("[T3 Code: ") || text.startsWith("Delegated task ");
+}
+
+/** Cold cache: compact automatically. High context with a warm cache: ask. */
+export function compactPlan(
+	tokens: number | null | undefined,
+	coldCache: boolean,
+): { title: string; ask: boolean } | undefined {
+	if (tokens == null) return undefined;
+	const highContext = tokens > HIGH_CONTEXT_COMPACT_THRESHOLD;
+	const coldLarge = coldCache && tokens > COLD_CACHE_COMPACT_THRESHOLD;
+	if (coldLarge) {
+		const what = highContext ? "CACHE COLD & HIGH CONTEXT" : "CACHE COLD";
+		return { title: `⚠ ${what}: ${tokensK(tokens)} context. Compacting before sending.`, ask: false };
+	}
+	if (highContext) {
+		return { title: `⚠ HIGH CONTEXT: ${tokensK(tokens)} tokens (>300k). Compact first?`, ask: true };
+	}
+	return undefined;
+}
 
 /** Computes whether Claude's 1-hour prompt cache is warm for `modelId` on this branch. */
 export function cacheState(entries: readonly SessionEntry[], modelId: string, now = Date.now()): CacheState {
@@ -70,7 +96,7 @@ export default function cacheGuard(pi: ExtensionAPI) {
 		if (seq !== refreshSeq) return;
 		clearTimer();
 
-		if (model?.provider !== "claude-code" || isSubagentSession(ctx)) {
+		if (model?.provider !== "claude-code" || isDelegatedThread() || isSubagentSession(ctx)) {
 			ctx.ui.setStatus(STATUS_KEY, undefined);
 			return;
 		}
@@ -104,38 +130,47 @@ export default function cacheGuard(pi: ExtensionAPI) {
 	pi.on("input", async (event, ctx) => {
 		if (!ctx.hasUI) return { action: "continue" };
 		const { isSubagentSession } = await loadRoleGuard();
-		if (ctx.model?.provider !== "claude-code" || isSubagentSession(ctx, event.text)) {
+		const subagent = isDelegatedThread() || isSubagentSession(ctx, event.text);
+		const isClaudeCode = ctx.model?.provider === "claude-code";
+		if (subagent || !isClaudeCode) {
 			refreshSeq++;
 			clearTimer();
 			ctx.ui.setStatus(STATUS_KEY, undefined);
+		}
+		if (subagent) return { action: "continue" };
+		if (
+			event.source === "extension" ||
+			event.streamingBehavior !== undefined ||
+			!ctx.isIdle()
+		) {
 			return { action: "continue" };
 		}
-		if (event.source === "extension" || event.streamingBehavior !== undefined) {
-			return { action: "continue" };
+		const coldCache =
+			isClaudeCode && !cacheState(ctx.sessionManager.getBranch(), ctx.model!.id, Date.now()).warm;
+		const plan = compactPlan(ctx.getContextUsage()?.tokens, coldCache);
+		if (!plan) return { action: "continue" };
+		if (plan.ask) {
+			// Automated wakes aren't watched, so they never wait on the card.
+			if (isAutomatedPrompt(event.text)) return { action: "continue" };
+			const choice = await ctx.ui.select(plan.title, ["Compact, then send", "Send anyway"]);
+			if (choice === "Send anyway") return { action: "continue" };
+			if (choice !== "Compact, then send") return { action: "handled" };
+		} else {
+			ctx.ui.setStatus(STATUS_KEY, plan.title);
 		}
-		const state = cacheState(ctx.sessionManager.getBranch(), ctx.model.id, Date.now());
-		if (state.warm) return { action: "continue" };
-		const tokens = ctx.getContextUsage()?.tokens;
-		if (tokens == null || tokens <= COMPACT_THRESHOLD) return { action: "continue" };
-
-		const choice = await ctx.ui.select(
-			`⚠ CACHE COLD: ${tokensK(tokens)} context. Compact first?`,
-			["Compact, then send", "Send anyway"],
-		);
-		if (choice === "Send anyway") return { action: "continue" };
-		if (choice === "Compact, then send") {
-			ctx.compact({
-				onComplete: () => {
-					const content = event.images?.length
-						? [{ type: "text" as const, text: event.text }, ...event.images]
-						: event.text;
-					pi.sendUserMessage(content, { expandPromptTemplates: true });
-				},
-				onError: (err) => {
-					ctx.ui.setStatus(STATUS_KEY, `⚠ compaction failed: ${err.message}. Resend your message.`);
-				},
-			});
-		}
+		const content = event.images?.length
+			? [{ type: "text" as const, text: event.text }, ...event.images]
+			: event.text;
+		ctx.compact({
+			onComplete: () => {
+				pi.sendUserMessage(content, { expandPromptTemplates: true });
+			},
+			onError: (err) => {
+				// Send anyway so an automated wake is never lost.
+				ctx.ui.setStatus(STATUS_KEY, `⚠ compaction failed: ${err.message}. Sent without compacting.`);
+				pi.sendUserMessage(content, { expandPromptTemplates: true });
+			},
+		});
 		return { action: "handled" };
 	});
 }

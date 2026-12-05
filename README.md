@@ -1,181 +1,126 @@
 # pi-efficient-setup
 
-A self-contained configuration kit for **T3 Code + Pi + Claude + Antigravity (`agy`)** built around two goals:
+How I run AI coding agents on a **Claude subscription** without burning through its limits: Claude plans and decides, a much cheaper model does the bulk of the work, and a few small extensions stop the expensive model from wasting tokens.
 
-1. **Save Claude subscription quota** — keep expensive Opus/Sonnet tokens for planning and orchestration, summarize context on Haiku, track Claude's 1-hour prompt cache across idle pauses, and keep raw logs/search results out of Claude's context window.
-2. **Delegate reliably across models** — route code exploration, web research, implementation, plan verification, and diff auditing to a cheaper worker (`antigravity/gemini-4-hydrogen` via `agy` by default) using explicit `Role:` presets.
-
----
-
-## How it works
-
-```text
-User ──▶ T3 Code ──▶ Pi (claude-code / Opus or Sonnet)   [Coordinator]
-                      │
-                      ├─ Extensions inside Pi:
-                      │   ├─ model-prompts.ts      (gives Claude delegation rules; /dsh toggles off)
-                      │   ├─ delegate-async.ts     (forces mode:"async" to avoid 5m HTTP timeouts)
-                      │   ├─ cache-guard.ts        (1h cache banner + prompt before >60k cold re-write)
-                      │   ├─ cheap-compaction.ts   (compacts via Haiku 5.5, never Opus/Sonnet)
-                      │   ├─ claude-tool-guard.ts  (repairs orphaned tool_use blocks in memory)
-                      │   ├─ compaction-pointer.ts (points to transcript-text + bash-runner)
-                      │   └─ role-guard.ts         (enforces Role: prompts & sandboxes Pi children)
-                      │
-                      └──▶ delegate_task (mode: "async")
-                             │
-                             ▼
-                     T3 Code ──▶ Antigravity (`agy` CLI / Gemini 4 Hydrogen)  [Worker]
-                                  ├─ reads ~/.gemini/GEMINI.md  (symlink → ~/.pi/agent/AGENTS.md)
-                                  └─ loads ~/.gemini/config/skills/<role>/SKILL.md
-```
-
-**Why run Claude through Pi instead of T3's `claudeAgent` driver?**
-All seven usage-saving and delegation extensions above run inside **Pi** (`pi-claude-code` talks to your Claude subscription through the official `claude` CLI while letting Pi own history, compaction, prompt sections, and tool guards). If you use `claudeAgent` directly in T3, none of these extensions run.
+This repo is my working configuration, cleaned of anything personal. It is meant to be read first and copied second. If you just want it installed, open this folder in a coding agent and ask it to follow [`AGENTS.md`](AGENTS.md).
 
 ---
 
-## Prerequisites
+## The problem
 
-1. **[T3 Code](https://t3.codes)** (desktop or server).
-2. **[Pi](https://github.com/earendil-works/pi)** (`pi`) + **[Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code)** (`npm install -g @anthropic-ai/claude-code`), logged in via `claude auth login`.
-   * Pi uses [`pi-claude-code`](https://github.com/earendil-works/pi-claude-code), which routes Pi requests through `claude -p` using your Claude Pro/Max login.
-3. **[Antigravity CLI (`agy`)](https://antigravity.google)** installed and logged in (`agy acp --login`), if using the default Antigravity worker setup.
-4. `python3` (for `bin/transcript-text`; uses stdlib only) and optionally `jq` (for JSON validation in `verify.sh`).
+A Claude Pro/Max plan has a 5-hour and a weekly limit. Most of what burns it isn't the hard thinking. It's the routine work around it:
 
----
+- **Exploration and command output.** Reading 30 files, running tests, or scraping docs puts thousands of tokens into the context of your most expensive model, and every later turn pays for them again.
+- **Routine edits.** A clear, well-scoped change doesn't need the best model to type it out.
+- **Cold-cache rewrites.** Claude caches your conversation for an hour. Come back after lunch to a 200k-token thread, and your next message re-sends all of it at full price.
+- **Compaction on the big model.** Summarizing a long thread with Opus costs about as much as the thread itself.
 
-## Where everything goes (and why)
+## The idea
 
-| Repo path | Installed path | Purpose |
-| :--- | :--- | :--- |
-| `pi/extensions/*.ts` | `~/.pi/agent/extensions/*.ts` | Pi extensions (cache guard, cheap compaction, role guard, async delegation, etc.). |
-| `pi/model-prompts/*.md` | `~/.pi/agent/model-prompts/*.md` | `claude.md` (delegation instructions for Claude) and `claude-haiku.md` (empty override so Haiku doesn't orchestrate). |
-| `pi/roles/*.md` | `~/.gemini/config/skills/<name>/SKILL.md`<br>symlinked from `~/.pi/agent/roles/<name>.md` | Role definitions (`cheap-worker`, `bash-runner`, `auditor`, `plan-auditor`, `web-researcher`). |
-| `pi/AGENTS.md` | `~/.pi/agent/AGENTS.md`<br>symlinked from `~/.gemini/GEMINI.md` | Global agent rules + `## Roles` instruction telling `agy` how to load `SKILL.md` for `Role:` tasks. |
-| `pi/settings.template.json` | `~/.pi/agent/settings.json` | Default provider (`claude-code`), `cacheWarming: "off"`, and `pi-claude-code` package. |
-| `bin/transcript-text` | `~/.local/bin/transcript-text` | Extracts readable lines from Pi/Claude `.jsonl` session logs for post-compaction search. |
+**Use the expensive model for judgement and a cheap model for everything else.** In practice:
 
-### Why roles live in `~/.gemini/config/skills/` and symlink back to `~/.pi/agent/roles/`
+1. **One coordinator, many cheap children.** Claude Opus is the coordinator. It talks to me, makes the plan, and decides. Anything mechanical goes to a *child* agent on a cheaper model (Gemini 4 Neon at low thinking, through my Google AI Pro plan). Only the child's short report comes back into Claude's context.
+2. **Children get a role, not a conversation.** Each child starts with `Role: <name>` and a self-contained brief. It never sees the coordinator's chat, so the brief has to name exact files and the exact change. That makes delegation cheap and predictable.
+3. **Trust, but verify mechanically.** A code-change brief ends with `done-when: <shell command>`, a command that succeeds only when the work is right. The coordinator runs it itself after the child reports. For risky or large changes, a second child (the *auditor*) checks the diff. It sees only the original brief, never the worker's own account of what it did.
+4. **Never pay twice for the same context.** The coordinator's prompt cache is tracked. If it went cold and the thread is big, the thread gets compacted on a cheap model *before* the message is sent.
+5. **Keep raw output out of the expensive context.** Logs, search results and old transcripts stay on disk. Children read them and return the few lines that matter.
 
-* T3 runs `agy` with an isolated `$GEMINI_HOME` and symlinks its `config/skills` folder to `~/.gemini/config/skills`.
-* `agy` refuses to read skill symlinks that point *outside* its `skills/` directory, so each `<name>/SKILL.md` must be a **real file** inside `~/.gemini/config/skills/`.
-* Meanwhile, Pi's `role-guard.ts` and `model-prompts.ts` look for `~/.pi/agent/roles/<name>.md`. Symlinking `~/.pi/agent/roles/<name>.md` → `~/.gemini/config/skills/<name>/SKILL.md` keeps one single source of truth for both `agy` children and Pi children.
-
-If you do **not** use `agy` (see [Adapting to other setups](#adapting-to-other-setups)), pass `--no-agy` to `install.sh` and `verify.sh`; roles will be copied directly into `~/.pi/agent/roles/` with no `~/.gemini/` files created.
+These ideas work in any harness that can start a sub-agent on another model. The rest of this README shows how I wire them up with T3 Code + Pi, which is the best fit I've found.
 
 ---
 
-## Quick start
+## How I use it day to day
 
-```bash
-git clone https://github.com/Emiliano-Aguilera/pi-efficient-setup.git
-cd pi-efficient-setup
+I open a thread in **T3 Code** on the `pi` provider with `claude-opus-5-5`, and I just talk to it. Behind the scenes:
 
-# Preview without changing files
-./install.sh --dry-run
+- **Questions about the code or setup** ("why does X fail?", "where is Y handled?"). Claude starts right away. If answering takes more than about five tool calls, it sends a `bash-runner` child to dig and gets back the evidence (`file:line` plus the relevant output), not the 50 files it read.
+- **Web research.** A `web-researcher` child searches docs, Reddit and Hacker News, saves the raw pages under `/tmp`, and returns a cited summary.
+- **Code changes beyond a small fix.** Claude first lists the stages: what it does itself, what goes to a `cheap-worker` child, and whether a `plan-auditor` checks the plan or an `auditor` checks the result. Then it **waits for my OK**. After the child finishes, Claude runs the `done-when` command. If the check fails, it tightens the brief and retries once one thinking level higher (low → medium → high). If that also fails, it does the work itself.
+- **Long threads.** I don't manage the cache. A status line shows `cache warm until 14:32` or `⚠ CACHE COLD`. If I come back to a cold, large thread, it is compacted on Haiku automatically and then my message is sent. Above 300k tokens with a warm cache, I get a card asking whether to compact first.
+- **After a compaction.** Claude is told where the full transcript lives. When it needs an old detail, it sends a `bash-runner` to grep it with `transcript-text` instead of guessing.
 
-# Install for Claude (via Pi) + Antigravity (agy)
-./install.sh
-
-# Verify links, JSON, extensions, and roles
-./verify.sh
-```
-
-Installer flags:
-* `--no-agy`: Skip `~/.gemini/` wiring; install roles directly as files in `~/.pi/agent/roles/`.
-* `--force`: Back up and replace an existing `~/.pi/agent/AGENTS.md` or non-symlink `~/.gemini/GEMINI.md`. (`~/.pi/agent/settings.json` is never overwritten if it already exists.)
-* `--dry-run`: Show actions without writing files.
-
-Make sure `~/.local/bin` is on your `PATH` so `transcript-text` is callable from agent shells.
+Child runs are always async: Claude starts the child, ends its turn, and is woken when the child finishes. Meanwhile I can keep chatting or start other work.
 
 ---
 
-## Configuring T3 Code
+## Why it's built this way
 
-T3's own `settings.json` holds machine-specific IDs and preferences, so it is intentionally left out of this repo. Apply these four settings in T3's UI or `~/.t3/userdata/settings.json`:
+Every choice below replaced something I tried first.
 
-1. **Use the `pi` provider for your Claude coordinator threads** (not `claudeAgent`).
-2. **Set Pi launch args to `--approve`** (`providerInstances.pi.config.launchArgs = "--approve"`) so T3 doesn't stall waiting on Pi tool-approval prompts.
-3. **Turn T3 idle compaction off** (`"idleCompaction": "off"`) so Pi's `cheap-compaction.ts` + `cache-guard.ts` control when and how compaction runs.
-4. **Point Antigravity to the `agy` CLI** (`providerInstances.antigravity.config.binaryPath = "agy"` or `~/.local/bin/agy`) instead of T3's bundled Antigravity server:
-   * **Important:** T3's bundled server ignores `~/.gemini/GEMINI.md` and project `AGENTS.md`, which breaks `Role:` loading. Using the standalone `agy` CLI loads both `~/.gemini/GEMINI.md` and `~/.gemini/config/skills/`.
+### Claude runs through Pi, not T3's built-in Claude driver
+[Pi](https://github.com/earendil-works/pi) is an agent harness with extensions: TypeScript hooks that can rewrite prompts, intercept messages and control compaction. [`pi-claude-code`](https://github.com/earendil-works/pi-claude-code) lets Pi use a Claude subscription through the official `claude` CLI. All the token-saving logic here lives in Pi extensions. With T3's built-in `claudeAgent` provider, none of it runs.
 
----
+### The cheap worker is Gemini 4 Neon at *low* thinking
+I tried several cheap workers first: Gemini Hydrogen at high thinking, then DeepSeek V4.1 Flash through a Mistral subscription. Two things decided it:
 
-## What each piece does
+- **Cost per finished task, not per token.** Neon is pricier per token than Hydrogen but thinks far less per level. One benchmark of tasks per month on Google AI Pro put Neon-low at roughly 3× more tasks than Hydrogen-high, and Neon-medium beat Hydrogen-high on both cost and quality.
+- **Subscription terms change.** Mistral started metering third-party harnesses against its much smaller API allowance, so I cancelled it.
 
-### Pi extensions (`pi/extensions/`)
+Auditors start at `medium` because missing a bug costs more than the extra thinking tokens. The worker is one block in [`pi/delegation.md`](pi/delegation.md), so switching it is a small edit (see [Adapting it](#adapting-it)).
 
-* **`role-guard.ts`** — When a Pi session's first user message contains `Role: <name>` (matching `~/.pi/agent/roles/<name>.md`), replaces the system prompt with that role's `.md`, strips coordinator prompt sections (`model_guidance`, `delegate_task`, personal `AGENTS.md`), restricts `edit`/`write` in read-only roles (`auditor`, `bash-runner`, `plan-auditor`, `web-researcher`) to `/tmp/`, and blocks destructive/mutating bash commands (`git commit/push/reset/...`, package installs, `.env`, `printenv`, `/bin/rm`, `find -delete`, and `curl`/`wget` outside `web-researcher`).
-* **`delegate-async.ts`** — Instructs the coordinator to use `mode: "async"` on `delegate_task` and rewrites any `mode: "wait"` calls to `"async"`. Prevents Pi's 5-minute HTTP idle timeout from failing long child runs and triggering duplicate retries.
-* **`model-prompts.ts`** — Injects `model-prompts/<prefix>.md` (or `<provider>--<prefix>.md`) into `systemPromptOptions.sections.model_guidance` on coordinator sessions (skipped on `Role:` children). Use `/dsh` in a session or `PI_MODEL_PROMPTS=off` to temporarily toggle it off.
-* **`cache-guard.ts`** — Tracks `claude-code`'s 1-hour prompt cache in T3's composer status bar (`cache warm until HH:MM` or `⚠ CACHE COLD: next message re-writes ~Nk tokens`). If the cache is cold and context exceeds `60_000` tokens, prompts **`Compact, then send`** vs **`Send anyway`**.
-  * *Why this matters with T3:* T3 stops idle Pi processes after 30 minutes and clears composer banners, while Claude's prompt cache lives 60 minutes. `cache-guard.ts` reads the session branch on disk, so it still knows the cache state after T3 restarts Pi.
-* **`cheap-compaction.ts`** — Hooks `session_before_compact` to summarize with `claude-code/claude-haiku-5-5` (`medium`) by default instead of Opus/Sonnet.
-* **`claude-tool-guard.ts`** — Hooks `context_with_system` for `claude-code` to drop errored/aborted assistant turns and synthesize error `toolResult`s in memory for orphaned `toolCall`s. Prevents Anthropic HTTP 400 (`tool_use ids were found without tool_result blocks`) from permanently wedging a thread while preserving prompt-cache reuse.
-* **`compaction-pointer.ts` + `bin/transcript-text`** — After compaction, adds a system section pointing the agent to the session `.jsonl` file and telling it to query pre-compaction details via `Role: bash-runner` + `transcript-text <file> | grep -n -i -C2 '<term>'` instead of reading raw JSONL into Claude's context.
+### Delegation is always async
+A blocking `delegate_task` call hits Pi's 5-minute HTTP idle timeout on long child runs. The child keeps running, the parent sees an error and retries, and you pay twice. `delegate-async.ts` rewrites every call to async.
 
-### Roles (`pi/roles/`)
+### Children are fenced in by role
+When Pi itself runs a child, `role-guard.ts` gives it only its role prompt. It strips the coordinator's delegation rules and personal instructions, so the child can't start its own children. Read-only roles can write only to `/tmp`. Dangerous shell commands (commit, push, reset, package installs, reading `.env`, `curl` outside research) are blocked. Children on Antigravity follow the same role files by instruction, not by enforcement.
 
-* **`cheap-worker`** — Implements a scoped plan with exact file paths and a `done-when: <cmd>` verification command. Does not redesign, weaken tests, commit, or install packages.
-* **`bash-runner`** — Runs commands and read-only repo investigations, logging full output under `/tmp/bash-runner/` and returning only the distilled evidence and `file:line` matches.
-* **`auditor`** — Checks a finished `cheap-worker` diff given only the working directory and the original brief (never the worker's report). Re-runs `done-when:` and reports evidence-backed bugs only.
-* **`plan-auditor`** — Verifies a proposed plan against actual files, symbols, and commands before coding starts.
-* **`web-researcher`** — Searches public docs, Reddit (via Arctic Shift), and Hacker News (`google_search` / `read_url_content`, or `web_enable` if `pi-web-access` is installed in Pi), saving raw fetches under `/tmp/web-researcher/`.
+### The cache guard compacts automatically, but only when it's free
+`pi-claude-code` uses Claude's 1-hour prompt cache. T3 stops idle Pi processes after 30 minutes, so nothing in memory knows the cache's state. The guard therefore reads the session file. My first version asked before every cold send. Then a background agent woke an idle 200k thread with nobody watching, re-sent it all at full price, and the dialog just sat there unanswered. Compaction loses nothing, because the full transcript stays on disk. So a cold cache over 60k now compacts silently. Above 300k with a *warm* cache, compacting is a real trade-off, so it asks. It only asks on messages I typed, never on automated wakes.
 
-> **Trust boundary note:** `role-guard.ts` hard-enforces command/file restrictions on **Pi** subagents (`haiku`, `mistral`, etc.). When a child runs on **Antigravity (`agy`)**, Pi is not in the loop—`agy` follows `GEMINI.md` + `SKILL.md` by instruction, gated by T3's runtime mode (`approval-required` vs `full-access`).
+### Compaction runs on Haiku
+`cheap-compaction.ts` summarizes with Haiku 5.5 instead of the coordinator model. Pi can only compact with models registered in Pi, so the Antigravity worker can't be used here.
 
----
+### Roles live in Antigravity's skills folder
+Antigravity loads skills only from `~/.gemini/config/skills/<name>/SKILL.md`, and it refuses skill files that are symlinks pointing elsewhere. So the real files live there, and Pi's `~/.pi/agent/roles/<name>.md` are symlinks *to* them. One copy serves both harnesses.
 
-## Adapting to other setups
+### One rules file, plus delegation rules only for coordinators
+`~/.pi/agent/AGENTS.md` holds my general working rules and is loaded everywhere. The delegation rules live in a separate `delegation.md`, so only coordinators get them: Pi loads it as Claude's model prompt, and Gemini coordinators get it through an include in `GEMINI.md`. A cheap model running solo, or a child, never sees "delegate everything" instructions.
 
-### 1. Switching the cheap worker model/provider
-
-Open `~/.pi/agent/model-prompts/claude.md` (or `pi/model-prompts/claude.md` before running `./install.sh`) and edit the 3-line target block at the top:
-
-* **Default (Antigravity / Gemini 4 Hydrogen):**
-  ```text
-  - `providerInstanceId`: `"antigravity"`
-  - `model`: `"gemini-4-hydrogen"`
-  - options: `thought_level: "high"`
-  ```
-* **Claude Haiku via Pi (only one subscription needed):**
-  ```text
-  - `providerInstanceId`: `"pi"`
-  - `model`: `"claude-code/claude-haiku-5-5"`
-  - options: `thinking: "high"`
-  ```
-  *(Uses Claude quota, though much less than Opus/Sonnet; gets hard `role-guard.ts` enforcement.)*
-* **Mistral subscription (e.g. DeepSeek in Pi):**
-  Install [`pi-mistral-subscription`](https://github.com/5omeOtherGuy/pi-mistral-subscription), log in via `/login`, and set:
-  ```text
-  - `providerInstanceId`: `"pi"`
-  - `model`: `"mistral/deepseek-v4-1-flash-1017"`
-  - options: `thinking: "high"`
-  ```
-* **Codex or any other T3 provider:**
-  Ask T3 (`orchestrator_capabilities`) which `providerInstanceId`, `model`, and option names (`effort`, `thinking`, `thought_level`) are available, update `claude.md`, and run `./install.sh --no-agy` if you aren't using `agy`. Make sure the target provider can read project/user rules or read `~/.pi/agent/roles/<name>.md`.
-
-### 2. Changing compaction models (`cheap-compaction.ts`)
-
-Pi cannot invoke T3's `antigravity` (`agy`) server directly, so `MODEL_CHAIN` in `~/.pi/agent/extensions/cheap-compaction.ts` must list **Pi-registered** providers (`pi --list-models` or `/model`).
-
-By default it uses `claude-code/claude-haiku-5-5` (`medium`). If you also configure Mistral, OpenRouter, or a direct API key in Pi, add that model *above* Haiku in `MODEL_CHAIN` (note that transcript text goes to whichever provider performs compaction).
-
-### 3. Tuning cache, compaction, and delegation thresholds
-
-* **Cold-cache prompt threshold:** Edit `COMPACT_THRESHOLD` (default `60_000`) or `CACHE_TTL_MS` (default `60 * 60_000`) at the top of `pi/extensions/cache-guard.ts`.
-* **Direct Anthropic API (`anthropic` provider instead of `pi-claude-code`):** Direct API uses 5-minute prompt caching by default and `pi-ai`'s built-in tool cleanup. Update the provider check and `CACHE_TTL_MS` in `cache-guard.ts` (and you can remove `claude-tool-guard.ts`).
-* **Auto-compaction threshold (`reserveTokens`):** `settings.template.json` intentionally omits `reserveTokens` so Pi uses its safe default. Only set a large `reserveTokens` (e.g. `700000` to compact around ~300k) if you know your model has a 1M context window (`pi-claude-code` gives 200k on models without `1M context` in their description—a 700k reserve on a 200k model makes the threshold negative).
-* **Delegation strictness:** Edit `pi/model-prompts/claude.md` to drop the confirmation gate before coding, change the `>5 tool calls` threshold, or relax `auditor` triggers.
-* **Personal rules (`AGENTS.md`):** Edit everything above `## Roles` freely; keep `AGENTS.md` concise since `agy` loads `~/.gemini/GEMINI.md` on every turn.
-* **Optional web fallback in Pi:** To give Pi sessions `web_enable` / `web_search` / `fetch_content`, add `"npm:pi-web-access@0.46.0"` to `packages` in `~/.pi/agent/settings.json` and create `~/.pi/agent/web-search.json` with `{"toolActivation": "auto"}`.
+### Rejected along the way
+- **Claude Code's native sub-agents.** Locked to Claude models, so no quota saving.
+- **Pi's `anthropic` OAuth provider.** It impersonates Claude Code. `pi-claude-code` uses the official CLI instead.
+- **Keeping the cache warm with pings.** `pi-claude-code` forces the 1-hour cache, and pinging an idle thread costs quota for nothing.
+- **Auto-compaction at 300k mid-turn.** It interrupted agents in the middle of work. Pi's default threshold plus the send-time guard works better.
+- **Hydrogen at high thinking as the worker.** More quota per task than Neon at medium.
 
 ---
 
-## Troubleshooting
+## What's in the repo
 
-* **`agy` ignores `Role:` tasks:** Check that T3's Antigravity `binaryPath` points to the `agy` CLI (not T3's bundled server), `~/.gemini/GEMINI.md` points to `~/.pi/agent/AGENTS.md`, and `~/.gemini/config/skills/<name>/SKILL.md` are **real files** (run `./verify.sh`).
-* **`cache-guard.ts` dialog dismissed without picking an option:** If you close the `Compact, then send` / `Send anyway` card instead of choosing, T3 may leave the turn spinning until you click Stop (a T3+Pi RPC quirk).
-* **Headless Linux / locked keyring (`agy` says `No browser is available` on boot):** If GNOME's login keyring stays locked after reboot, `agy` falls back to `~/.t3/userdata/providers/antigravity/<hash>/antigravity-oauth-token`. Unlocking the desktop session or copying your keyring's `service=gemini, username=antigravity` JSON entry to that file (mode `600`) resolves it.
-* **`html_render` pages missing from `agy` in T3 0.1.9:** `agy` 1.5 prefixes MCP tool titles with `Run mcp_...`, which T3 0.1.9 doesn't recognize when rendering inline HTML pages. The five engineering/research roles here don't use `html_render`, so this only affects custom visualization tools.
+- **`pi/extensions/`:** the Pi extensions. Each file starts with a comment saying what it does.
+  - `delegate-async.ts`: forces async delegation.
+  - `role-guard.ts`: enforces child roles.
+  - `model-prompts.ts`: loads `model-prompts/<model>.md` into coordinator sessions. `/dsh` toggles it off.
+  - `cache-guard.ts`: shows the cache status and decides when to compact before sending.
+  - `cheap-compaction.ts`: compacts on Haiku.
+  - `claude-tool-guard.ts`: repairs half-finished tool calls that would otherwise jam a Claude thread with HTTP 400s.
+  - `compaction-pointer.ts`: tells Claude where the pre-compaction transcript is.
+- **`pi/delegation.md`:** the coordinator's delegation rules and the choice of worker model.
+- **`pi/roles/`:**
+  - `cheap-worker`: implements a scoped change.
+  - `bash-runner`: commands and read-only investigation.
+  - `web-researcher`: web research.
+  - `plan-auditor`: checks a plan against the real code before work starts.
+  - `auditor`: checks a finished diff.
+- **`pi/AGENTS.md`:** a starter set of general rules. Replace them with your own and keep the `## Roles` section.
+- **`pi/model-prompts/claude-haiku.md`:** an empty file, so Haiku sessions don't get the coordinator prompt.
+- **`pi/settings.template.json`:** the Pi settings that matter (Claude via `pi-claude-code`, cache warming off).
+- **`bin/transcript-text`:** prints readable lines from a session `.jsonl`, for grepping old transcripts.
+- **`verify.sh`:** a read-only health check of an installed setup.
+
+## Installing
+
+You need [T3 Code](https://t3.codes), [Pi](https://github.com/earendil-works/pi), the [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code) logged in, and an Antigravity (Google AI Pro) login in T3. Then either:
+
+- **Ask an agent.** Open this repo in Pi, Claude Code, Codex or similar and say *"install this setup by following AGENTS.md"*.
+- **Do it yourself.** The steps in [`AGENTS.md`](AGENTS.md) are a short list of copies and symlinks.
+
+Afterwards, run `./verify.sh`.
+
+## Adapting it
+
+- **Different worker model.** Edit the worker block in `pi/delegation.md`. Ask T3's `orchestrator_capabilities` tool which providers, models and option names you have. A Pi-hosted worker (e.g. Haiku via `claude-code`) also gets `role-guard.ts`'s hard limits, at the cost of using Claude quota.
+- **No Antigravity.** Put the roles straight into `~/.pi/agent/roles/` as files and skip everything under `~/.gemini`.
+- **No T3.** The extensions still work in plain Pi, but `delegate_task` is a T3 tool. You'd need another way to start child agents, and then the ideas above are what carries over.
+- **Thresholds.** The cold-cache (60k) and high-context (300k) limits are constants at the top of `cache-guard.ts`. The "beyond about five tool calls" rule and the audit triggers are plain sentences in `delegation.md`.
+- **Your own voice.** `delegation.md` and `pi/AGENTS.md` are written in the first person ("wait for my OK"). Edit them to match how you want to work.
